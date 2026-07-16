@@ -71,7 +71,15 @@ class Theme:
 DEFAULT_VENDOR_ID = 0x1189
 DEFAULT_PRODUCT_ID = 0x8890
 REPORT_ID = 0x03
-ACTION_IDS =[1, 2, 3, 13, 15, 14]
+
+# --- DEVICE LAYOUTS ---
+# action_ids: hardware action ID per UI slot. For knob layouts the last
+# three slots are Knob CCW, Knob CW and Knob Press.
+LAYOUTS = {
+    "3 Keys + Knob": {"keys": 3, "knob": True, "action_ids": [1, 2, 3, 13, 15, 14]},
+    "4 Keys": {"keys": 4, "knob": False, "action_ids": [1, 2, 3, 4]},
+}
+DEFAULT_LAYOUT = "3 Keys + Knob"
 
 # --- KEY MAPPINGS ---
 KEY_MAP = {
@@ -144,12 +152,13 @@ MAPPINGS_FILE = os.path.join(APP_DATA_DIR, "mappings.json")
 
 # --- HARDWARE CONTROLLER ---
 class MacroPadDevice:
-    def __init__(self, vendor_id, product_id):
+    def __init__(self, vendor_id, product_id, action_ids=None):
         self.device = None
         self.working_strategy = None
         self._connected = False
         self.vid = vendor_id
         self.pid = product_id
+        self.action_ids = list(action_ids) if action_ids else list(LAYOUTS[DEFAULT_LAYOUT]["action_ids"])
 
     def is_connected(self):
         return self._connected
@@ -214,16 +223,16 @@ class MacroPadDevice:
     def save_to_flash(self): return self.write_data([0xAA, 0xAA])
     
     def set_key(self, ui_index, mod, code):
-        action = ACTION_IDS[ui_index]
+        action = self.action_ids[ui_index]
         self.write_data([action, 1, 1, 0, 0, 0])
         return self.write_data([action, 1, 1, 1, mod, code])
 
     def set_media(self, ui_index, b1, b2):
-        action = ACTION_IDS[ui_index]
+        action = self.action_ids[ui_index]
         return self.write_data([action, 2, b1, b2])
 
     def set_mouse(self, ui_index, btn, scroll, mod=0):
-        action = ACTION_IDS[ui_index]
+        action = self.action_ids[ui_index]
         
         # Hardware Limitation Fix: The generic macropad firmware descriptor only supports a 3-button mouse. 
         # Attempting to send Back (8) or Forward (16) causes the OS to ignore it because it falls outside the descriptor bits.
@@ -259,11 +268,11 @@ class VMacroApp(ctk.CTk):
         except Exception:
             pass
 
-        self.pad = MacroPadDevice(self.cfg_vid, self.cfg_pid)
+        self.pad = MacroPadDevice(self.cfg_vid, self.cfg_pid, self.layout["action_ids"])
         self.presets = self.load_presets()
         self.app_mappings = self.load_mappings()
-        
-        self.current_data =[{"type": "key", "mod": 0, "code": 0, "mouse_btn": 0, "mouse_scroll": 0} for _ in range(6)]
+
+        self.current_data = self.normalize_slots([])
         self.led_mode = 1
         self.selected_key_index = 0
         self.current_preset_name = None
@@ -306,6 +315,32 @@ class VMacroApp(ctk.CTk):
         if getattr(sys, 'frozen', False):
             threading.Thread(target=self.check_for_updates, daemon=True).start()
 
+    @property
+    def layout(self):
+        return LAYOUTS.get(self.cfg_layout, LAYOUTS[DEFAULT_LAYOUT])
+
+    @property
+    def num_slots(self):
+        return len(self.layout["action_ids"])
+
+    def normalize_slots(self, keys):
+        # Pad or truncate a preset's key list to match the active layout
+        keys = list(keys)[:self.num_slots]
+        while len(keys) < self.num_slots:
+            keys.append({"type": "key", "mod": 0, "code": 0, "mouse_btn": 0, "mouse_scroll": 0})
+        return keys
+
+    def set_device_layout(self, name):
+        if name not in LAYOUTS or name == self.cfg_layout:
+            return
+        self.cfg_layout = name
+        self.pad.action_ids = list(self.layout["action_ids"])
+        self.current_data = self.normalize_slots(self.current_data)
+        self.selected_key_index = 0
+        if self.winfo_exists():
+            self.update_editor_ui()
+            self.draw_visualizer()
+
     def resource_path(self, relative_path):
         try:
             base_path = sys._MEIPASS
@@ -321,7 +356,8 @@ class VMacroApp(ctk.CTk):
         self.cfg_notify_status = False
         self.cfg_tray_enabled = True
         self.cfg_startup = True
-        
+        self.cfg_layout = DEFAULT_LAYOUT
+
         if os.path.exists(CONFIG_FILE):
             try:
                 with open(CONFIG_FILE, "r") as f:
@@ -333,6 +369,9 @@ class VMacroApp(ctk.CTk):
                     self.cfg_notify_status = conf.get("notify_status", False)
                     self.cfg_tray_enabled = conf.get("tray_enabled", True)
                     self.cfg_startup = conf.get("startup_enabled", True)
+                    layout = conf.get("layout", DEFAULT_LAYOUT)
+                    if layout in LAYOUTS:
+                        self.cfg_layout = layout
             except: pass
 
     def load_config_state_ui_vars(self):
@@ -359,7 +398,8 @@ class VMacroApp(ctk.CTk):
                     "notify_preset": self.cfg_notify_preset,
                     "notify_status": self.cfg_notify_status,
                     "tray_enabled": self.cfg_tray_enabled,
-                    "startup_enabled": self.cfg_startup
+                    "startup_enabled": self.cfg_startup,
+                    "layout": self.cfg_layout
                 }, f, indent=4)
         except: pass
 
@@ -522,19 +562,19 @@ class VMacroApp(ctk.CTk):
     def open_settings_ui(self):
         win = ctk.CTkToplevel(self)
         win.title("Settings")
-        win.geometry("420x560")
+        win.geometry("420x620")
         win.resizable(False, False)
         win.attributes("-topmost", True)
         win.configure(fg_color=Theme.CONTAINER_BG)
-        
+
         try:
             icon_path = self.resource_path("vmacropad.ico")
             win.iconbitmap(icon_path)
         except: pass
-        
+
         try:
             x = self.winfo_x() + (self.winfo_width()//2) - 210
-            y = self.winfo_y() + (self.winfo_height()//2) - 280
+            y = self.winfo_y() + (self.winfo_height()//2) - 310
             win.geometry(f"+{x}+{y}")
         except: pass
 
@@ -557,6 +597,11 @@ class VMacroApp(ctk.CTk):
         entry_pid = ctk.CTkEntry(frm_hw, width=120)
         entry_pid.insert(0, hex(self.cfg_pid))
         entry_pid.grid(row=1, column=1, padx=10, pady=5)
+
+        ctk.CTkLabel(frm_hw, text="Device Layout:", text_color=Theme.TEXT_SECONDARY).grid(row=2, column=0, sticky="w", pady=5)
+        cb_layout = ctk.CTkOptionMenu(frm_hw, values=list(LAYOUTS.keys()), width=140)
+        cb_layout.set(self.cfg_layout)
+        cb_layout.grid(row=2, column=1, padx=10, pady=5)
 
         def save_and_close():
             self.cfg_notify_preset = var_notif_p.get()
@@ -583,6 +628,7 @@ class VMacroApp(ctk.CTk):
             except ValueError:
                 messagebox.showerror("Error", "Invalid Hex format for VID/PID (Use 0x...)")
                 return
+            self.set_device_layout(cb_layout.get())
             self.save_config_state()
             win.destroy()
 
@@ -941,7 +987,7 @@ class VMacroApp(ctk.CTk):
         data = self.presets[name]
         
         cleaned_data =[]
-        for d in data["keys"]:
+        for d in self.normalize_slots(data["keys"]):
             new_d = dict(d)
             if "type" not in new_d: new_d["type"] = "key"
             if "code" not in new_d: new_d["code"] = 0
@@ -1007,30 +1053,36 @@ class VMacroApp(ctk.CTk):
         cx, cy = w // 2, h // 2
         key_size = 80
         gap = 30
-        
-        total_width = (3 * key_size) + (3 * gap) + 120
+        n_keys = self.layout["keys"]
+        has_knob = self.layout["knob"]
+
+        keys_width = (n_keys * key_size) + ((n_keys - 1) * gap)
+        total_width = keys_width + (gap + 120 if has_knob else 0)
         start_x = cx - (total_width / 2)
         key_y = cy - (key_size // 2)
-        
-        for i in range(3):
+
+        for i in range(n_keys):
             x = start_x + (i * (key_size + gap))
             is_sel = (i == self.selected_key_index)
             fill = accent if is_sel else Theme.CONTAINER_BG
             outline = "#ffffff" if is_sel else "#333333"
             width = 3 if is_sel else 2
-            
+
             tag = f"key_{i}"
             self.create_rounded_rect(x, key_y, x+key_size, key_y+key_size, radius=15, fill=fill, outline=outline, width=width, tags=tag)
             text_color = Theme.TEXT_INVERSE if (is_sel and not self.is_dark(accent)) else Theme.TEXT_PRIMARY
             self.canvas.create_text(x + key_size/2, key_y + key_size/2, text=str(i+1), fill=text_color, font=("Segoe UI", 24, "bold"), tags=tag)
 
-        knob_x = start_x + (3 * (key_size + gap)) + 60
+        if not has_knob:
+            return
+
+        knob_x = start_x + keys_width + gap + 60
         knob_y = cy
         knob_r = 50
-        is_ccw = (self.selected_key_index == 3)
-        is_cw = (self.selected_key_index == 4)
-        is_press = (self.selected_key_index == 5)
-        
+        is_ccw = (self.selected_key_index == n_keys)
+        is_cw = (self.selected_key_index == n_keys + 1)
+        is_press = (self.selected_key_index == n_keys + 2)
+
         self.canvas.create_oval(knob_x-knob_r, knob_y-knob_r, knob_x+knob_r, knob_y+knob_r, fill=Theme.CONTAINER_BG, outline="#333333", width=2)
         self.canvas.create_arc(knob_x-knob_r, knob_y-knob_r, knob_x+knob_r, knob_y+knob_r, start=90, extent=180, fill=accent if is_ccw else "#444444", style=tk.PIESLICE)
         self.canvas.create_arc(knob_x-knob_r, knob_y-knob_r, knob_x+knob_r, knob_y+knob_r, start=270, extent=180, fill=accent if is_cw else "#444444", style=tk.PIESLICE)
@@ -1054,29 +1106,33 @@ class VMacroApp(ctk.CTk):
         cx, cy = w // 2, h // 2
         key_size = 80
         gap = 30
-        
-        total_width = (3 * key_size) + (3 * gap) + 120
+        n_keys = self.layout["keys"]
+        has_knob = self.layout["knob"]
+
+        keys_width = (n_keys * key_size) + ((n_keys - 1) * gap)
+        total_width = keys_width + (gap + 120 if has_knob else 0)
         start_x = cx - (total_width / 2)
         key_y = cy - (key_size // 2)
-        
-        for i in range(3):
+
+        for i in range(n_keys):
             kx = start_x + (i * (key_size + gap))
             if kx <= event.x <= kx+key_size and key_y <= event.y <= key_y+key_size:
                 self.selected_key_index = i
                 self.update_editor_ui()
                 self.draw_visualizer()
                 return
-        
-        knob_x = start_x + (3 * (key_size + gap)) + 60
-        knob_y = cy
-        dx = event.x - knob_x
-        dy = event.y - knob_y
-        dist = math.sqrt(dx*dx + dy*dy)
-        if dist <= 18:
-            self.selected_key_index = 5
-        elif dist <= 50:
-            self.selected_key_index = 3 if dx < 0 else 4
-        
+
+        if has_knob:
+            knob_x = start_x + keys_width + gap + 60
+            knob_y = cy
+            dx = event.x - knob_x
+            dy = event.y - knob_y
+            dist = math.sqrt(dx*dx + dy*dy)
+            if dist <= 18:
+                self.selected_key_index = n_keys + 2
+            elif dist <= 50:
+                self.selected_key_index = n_keys if dx < 0 else n_keys + 1
+
         self.update_editor_ui()
         self.draw_visualizer()
 
