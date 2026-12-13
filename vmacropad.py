@@ -1,6 +1,7 @@
+# pyinstaller --noconsole --onefile --icon=vmacropad.ico --add-data "vmacropad.ico;." --collect-all customtkinter vmacropad.py
+
 import customtkinter as ctk
 import tkinter as tk
-import tkinter.ttk as ttk
 from tkinter import messagebox, colorchooser
 import hid
 import json
@@ -19,7 +20,7 @@ import re
 
 # --- WINDOWS APP ID FIX ---
 try:
-    myappid = u'VMacropad.Manager.1.1.1'
+    myappid = u'VMacropad.Manager.1.1'
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(myappid)
 except:
     pass
@@ -40,6 +41,14 @@ psutil = None
 win32gui = None
 win32process = None
 win32com = None
+keyboard = None
+AudioUtilities = None
+ISimpleAudioVolume = None
+IAudioEndpointVolume = None
+CoInitialize = None
+CoUninitialize = None
+
+MISSING_LIBS = []
 
 try:
     import psutil
@@ -47,7 +56,14 @@ try:
     import win32process
     import win32com.client
 except ImportError:
-    print("Warning: 'psutil' or 'pywin32' missing. Auto-switching disabled.")
+    MISSING_LIBS.append("psutil/pywin32")
+
+try:
+    import keyboard
+    from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume, ISimpleAudioVolume
+    from comtypes import CLSCTX_ALL, CoInitialize, CoUninitialize
+except ImportError:
+    MISSING_LIBS.append("keyboard/pycaw/comtypes")
 
 # --- THEME DEFINITION ---
 class Theme:
@@ -136,9 +152,15 @@ MOUSE_WHEEL = {
 
 LED_MODES = {"Off": 0, "Static": 1, "Breathing": 2}
 
+# --- INTERNAL TRIGGER MAPPING ---
+INTERNAL_TRIGGER_KEYS = [
+    104, 105, 106, 107, 108, 109 # F13 - F18
+]
+TRIGGER_MODIFIER = 7 # Ctrl (1) + Shift (2) + Alt (4)
+
 # --- APP INFO ---
 APP_NAME = "VMacropad"
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.1.3"
 GITHUB_REPO = "visiuun/vmacropad"
 
 # --- FILE PATHS ---
@@ -149,6 +171,130 @@ if not os.path.exists(APP_DATA_DIR):
 CONFIG_FILE = os.path.join(APP_DATA_DIR, "config.json")
 PRESETS_FILE = os.path.join(APP_DATA_DIR, "presets.json")
 MAPPINGS_FILE = os.path.join(APP_DATA_DIR, "mappings.json")
+
+# --- MACRO EXECUTOR ---
+class MacroExecutor:
+    _lock = threading.Lock()
+
+    @staticmethod
+    def play_macro(steps):
+        if not keyboard or not steps: return
+        def _run():
+            with MacroExecutor._lock:
+                time.sleep(0.04)
+                # Release residual trigger modifiers to prevent modifier cross-talk
+                for mod in ('ctrl', 'alt', 'shift', 'windows'):
+                    try: keyboard.release(mod)
+                    except: pass
+                time.sleep(0.01)
+                
+                for step in steps:
+                    stype = step.get("type")
+                    try:
+                        if stype == "press":
+                            k = step.get("key", "")
+                            if k: keyboard.send(k)
+                        elif stype == "down":
+                            k = step.get("key", "")
+                            if k: keyboard.press(k)
+                        elif stype == "up":
+                            k = step.get("key", "")
+                            if k: keyboard.release(k)
+                        elif stype == "text":
+                            t = step.get("text", "")
+                            if t: keyboard.write(t, delay=0.002)
+                        elif stype == "delay":
+                            ms = float(step.get("ms", 50))
+                            time.sleep(max(0.001, ms / 1000.0))
+                    except Exception as err:
+                        print(f"Macro step execution error: {err}")
+        threading.Thread(target=_run, daemon=True).start()
+
+# --- AUDIO CONTROLLER ---
+class AppAudioController:
+    @staticmethod
+    def adjust_app_volume(app_exe, action):
+        """
+        action: 'up', 'down', 'mute'
+        app_exe: 'chrome.exe', 'spotify.exe'
+        """
+        if not AudioUtilities: return
+        
+        # Initialize COM for this thread
+        try: CoInitialize()
+        except: pass
+
+        try:
+            found = False
+            detected_apps = []
+            
+            # Clean search term: remove .exe to allow partial matching
+            # e.g., "TIDAL.exe" -> "tidal" which matches "TIDALPlayer.exe"
+            clean_target = app_exe.lower().replace(".exe", "").strip()
+
+            # Directly fetch sessions, skipping any "Speakers" activation checks
+            sessions = AudioUtilities.GetAllSessions()
+            
+            for session in sessions:
+                try:
+                    process = session.Process
+                    if process:
+                        try: p_name = process.name()
+                        except: continue
+                        
+                        if p_name:
+                            detected_apps.append(p_name)
+                            # Fuzzy matching: check if cleaned target is inside process name
+                            if clean_target in p_name.lower():
+                                found = True
+                                volume = session.SimpleAudioVolume
+                                if action == 'mute':
+                                    current = volume.GetMute()
+                                    volume.SetMute(not current, None)
+                                else:
+                                    current_vol = volume.GetMasterVolume()
+                                    step = 0.05
+                                    new_vol = current_vol + step if action == 'up' else current_vol - step
+                                    new_vol = max(0.0, min(1.0, new_vol))
+                                    volume.SetMasterVolume(new_vol, None)
+                                    print(f"Adjusted volume for {p_name}")
+                except Exception:
+                    continue
+            
+            print(f"Search: '{clean_target}' | Found Apps: {detected_apps}")
+
+            # Fallback to Master Volume ONLY if the search worked but app wasn't found
+            if not found:
+                print(f"App '{app_exe}' not found. Falling back to Master Volume.")
+                AppAudioController._adjust_master_volume_internal(action)
+                
+        except Exception as e:
+            print(f"Audio Library Error: {e}")
+            # If library fails completely, try fallback
+            AppAudioController._adjust_master_volume_internal(action)
+        finally:
+            try: CoUninitialize()
+            except: pass
+
+    @staticmethod
+    def _adjust_master_volume_internal(action):
+        """
+        Stable fallback: Uses keyboard simulation for master volume.
+        """
+        if not keyboard:
+            print("Keyboard library missing, cannot adjust master volume.")
+            return
+
+        try:
+            if action == 'mute':
+                keyboard.send('volume mute')
+            elif action == 'up':
+                keyboard.send('volume up')
+            elif action == 'down':
+                keyboard.send('volume down')
+        except Exception as e:
+            print(f"Master Volume Key Error: {e}")
+
 
 # --- HARDWARE CONTROLLER ---
 class MacroPadDevice:
@@ -202,7 +348,7 @@ class MacroPadDevice:
     def write_data(self, payload):
         if not self.device: return False
         buf_65 = [REPORT_ID] + payload + [0] * (64 - len(payload))
-        strategies =[('output', buf_65), ('feature', buf_65)]
+        strategies = [('output', buf_65), ('feature', buf_65)]
         
         if self.working_strategy == 'output': strategies = [strategies[0], strategies[1]]
         elif self.working_strategy == 'feature': strategies = [strategies[1], strategies[0]]
@@ -224,7 +370,7 @@ class MacroPadDevice:
     
     def set_key(self, ui_index, mod, code):
         action = self.action_ids[ui_index]
-        self.write_data([action, 1, 1, 0, 0, 0])
+        self.write_data([action, 1, 1, 0, mod, 0])
         return self.write_data([action, 1, 1, 1, mod, code])
 
     def set_media(self, ui_index, b1, b2):
@@ -268,11 +414,17 @@ class VMacroApp(ctk.CTk):
         except Exception:
             pass
 
+        if MISSING_LIBS:
+            messagebox.showwarning("Missing Dependencies", 
+                f"Features limited.\nTo enable App Volume control and Auto-Switching,\ninstall libraries: pip install keyboard pycaw comtypes psutil\n\nMissing: {', '.join(MISSING_LIBS)}")
+
         self.pad = MacroPadDevice(self.cfg_vid, self.cfg_pid, self.layout["action_ids"])
         self.presets = self.load_presets()
         self.app_mappings = self.load_mappings()
 
         self.current_data = self.normalize_slots([])
+        self.is_recording_macro = False
+        self.macro_hook = None
         self.led_mode = 1
         self.selected_key_index = 0
         self.current_preset_name = None
@@ -288,6 +440,9 @@ class VMacroApp(ctk.CTk):
         self.last_auto_uploaded_preset = None
         
         self.manual_override = False
+
+        # Active Hotkeys for App Volume
+        self.active_hotkeys = []
 
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(0, weight=1)
@@ -441,7 +596,7 @@ class VMacroApp(ctk.CTk):
                     is_newer = False
                 
                 if tag and is_newer:
-                    assets = data.get("assets",[])
+                    assets = data.get("assets", [])
                     exe_url = next((a["browser_download_url"] for a in assets if a["name"].endswith(".exe")), None)
                     if exe_url:
                         self.after(0, lambda: self.show_update_button(tag, exe_url))
@@ -548,7 +703,7 @@ class VMacroApp(ctk.CTk):
         btn_frame.grid(row=3, column=0, sticky="ew", pady=20, padx=20)
         btn_frame.grid_columnconfigure((0,1), weight=1)
 
-        self.btn_add = ctk.CTkButton(btn_frame, text="NEW", font=Theme.FONT_BODY, fg_color=Theme.BUTTON_HOVER, hover_color=Theme.TEXT_DISABLED, command=self.add_preset)
+        self.btn_add = ctk.CTkButton(btn_frame, text="NEW/SAVE", font=Theme.FONT_BODY, fg_color=Theme.BUTTON_HOVER, hover_color=Theme.TEXT_DISABLED, command=self.add_preset)
         self.btn_add.grid(row=0, column=0, padx=5, sticky="ew")
         
         self.btn_del = ctk.CTkButton(btn_frame, text="DELETE", font=Theme.FONT_BODY, fg_color="#441111", hover_color="#802122", command=self.del_preset)
@@ -691,8 +846,10 @@ class VMacroApp(ctk.CTk):
         
         self.editor_frame.grid(row=2, column=0, sticky="ew", pady=20)
         
-        self.tab_input = self.editor_frame.add("Input / Macro") 
+        self.tab_input = self.editor_frame.add("Keys & Mouse")
+        self.tab_macro = self.editor_frame.add("Macro Composer")
         self.tab_media = self.editor_frame.add("Media")
+        self.tab_app_audio = self.editor_frame.add("App Audio")
         self.tab_led = self.editor_frame.add("LED")
         self.tab_mappings = self.editor_frame.add("App Mappings")
         
@@ -709,6 +866,7 @@ class VMacroApp(ctk.CTk):
         self.btn_upload.grid(row=3, column=0, sticky="ew", pady=(10,0))
 
     def setup_tab_content(self):
+        # --- INPUT TAB ---
         input_container = ctk.CTkFrame(self.tab_input, fg_color="transparent")
         input_container.pack(pady=5, fill="both", expand=True)
 
@@ -720,11 +878,11 @@ class VMacroApp(ctk.CTk):
         self.var_alt = ctk.BooleanVar()
         self.var_win = ctk.BooleanVar()
         
-        for t, v in[("Ctrl", self.var_ctrl), ("Shift", self.var_shift), ("Alt", self.var_alt), ("Win", self.var_win)]:
-            ctk.CTkCheckBox(mod_frame, text=t, variable=v, command=lambda: self.store_ui_state("mod"), fg_color=Theme.ACTIVE_BUTTON, text_color=Theme.TEXT_PRIMARY).pack(side="left", padx=10)
+        for t, v in [("Ctrl", self.var_ctrl), ("Shift", self.var_shift), ("Alt", self.var_alt), ("Win", self.var_win)]:
+            ctk.CTkCheckBox(mod_frame, text=t, variable=v, command=self.store_ui_state, fg_color=Theme.ACTIVE_BUTTON, text_color=Theme.TEXT_PRIMARY).pack(side="left", padx=10)
 
         ctk.CTkLabel(input_container, text="Keyboard Key", font=("Segoe UI", 12, "bold"), text_color=Theme.TEXT_SECONDARY).pack(pady=(15,0))
-        self.cb_key = ctk.CTkComboBox(input_container, values=list(KEY_MAP.keys()), state="readonly", width=250, command=lambda v: self.store_ui_state("key"))
+        self.cb_key = ctk.CTkComboBox(input_container, values=list(KEY_MAP.keys()), command=self.store_ui_state, width=300)
         self.cb_key.pack(pady=5)
 
         ctk.CTkLabel(input_container, text="--- AND / OR ---", font=("Segoe UI", 10), text_color=Theme.TEXT_DISABLED).pack(pady=5)
@@ -733,22 +891,454 @@ class VMacroApp(ctk.CTk):
         mouse_frame.pack(pady=5)
         
         ctk.CTkLabel(mouse_frame, text="Mouse Button", font=("Segoe UI", 12, "bold"), text_color=Theme.TEXT_SECONDARY).grid(row=0, column=0, padx=10)
-        self.cb_mouse_btn = ctk.CTkComboBox(mouse_frame, values=list(MOUSE_BUTTONS.keys()), state="readonly", width=160, command=lambda v: self.store_ui_state("mouse_btn"))
+        self.cb_mouse_btn = ctk.CTkComboBox(mouse_frame, values=list(MOUSE_BUTTONS.keys()), command=self.store_ui_state, width=140)
         self.cb_mouse_btn.grid(row=1, column=0, padx=10)
 
         ctk.CTkLabel(mouse_frame, text="Mouse Wheel", font=("Segoe UI", 12, "bold"), text_color=Theme.TEXT_SECONDARY).grid(row=0, column=1, padx=10)
-        self.cb_mouse_scroll = ctk.CTkComboBox(mouse_frame, values=list(MOUSE_WHEEL.keys()), state="readonly", width=160, command=lambda v: self.store_ui_state("mouse_scroll"))
+        self.cb_mouse_scroll = ctk.CTkComboBox(mouse_frame, values=list(MOUSE_WHEEL.keys()), command=self.store_ui_state, width=140)
         self.cb_mouse_scroll.grid(row=1, column=1, padx=10)
 
-        self.cb_media = ctk.CTkComboBox(self.tab_media, values=list(MEDIA_MAP.keys()), state="readonly", width=250, command=lambda v: self.store_ui_state("media"))
+        # --- MACRO COMPOSER TAB ---
+        self.setup_macro_tab_content()
+
+        # --- MEDIA TAB ---
+        self.cb_media = ctk.CTkComboBox(self.tab_media, values=list(MEDIA_MAP.keys()), command=self.store_ui_state, width=300)
         self.cb_media.pack(pady=30)
 
-        self.cb_led = ctk.CTkComboBox(self.tab_led, values=list(LED_MODES.keys()), state="readonly", width=250, command=self.store_led_state)
+        # --- APP AUDIO TAB ---
+        if "keyboard/pycaw/comtypes" in MISSING_LIBS:
+            ctk.CTkLabel(self.tab_app_audio, text="Missing libraries (keyboard, pycaw, comtypes).\nCannot enable App Volume control.", text_color="red").pack(pady=20)
+        else:
+            app_audio_frame = ctk.CTkFrame(self.tab_app_audio, fg_color="transparent")
+            app_audio_frame.pack(pady=10, fill="x", padx=20)
+            
+            ctk.CTkLabel(app_audio_frame, text="Target Process Name (.exe)", text_color=Theme.TEXT_SECONDARY, font=("Segoe UI", 12, "bold")).pack(anchor="w")
+            
+            row1 = ctk.CTkFrame(app_audio_frame, fg_color="transparent")
+            row1.pack(fill="x", pady=5)
+            self.entry_app_name = ctk.CTkEntry(row1, placeholder_text="e.g., spotify.exe")
+            self.entry_app_name.pack(side="left", fill="x", expand=True, padx=(0, 10))
+            self.entry_app_name.bind("<KeyRelease>", self.store_ui_state)
+            
+            btn_link_vol = ctk.CTkButton(row1, text="Grab Active App", width=120, fg_color=Theme.WIDGET_BG, command=self.grab_app_for_volume)
+            btn_link_vol.pack(side="right")
+            
+            ctk.CTkLabel(app_audio_frame, text="Action", text_color=Theme.TEXT_SECONDARY, font=("Segoe UI", 12, "bold")).pack(anchor="w", pady=(15, 0))
+            self.cb_app_action = ctk.CTkComboBox(app_audio_frame, values=["Volume Up", "Volume Down", "Mute"], command=self.store_ui_state)
+            self.cb_app_action.pack(fill="x", pady=5)
+            
+            ctk.CTkLabel(self.tab_app_audio, text="Note: If app is not found, controls Master Volume.\nRequires this software to be running.", 
+                         text_color=Theme.TEXT_DISABLED, font=("Segoe UI", 10)).pack(pady=20)
+
+        # --- LED TAB ---
+        self.cb_led = ctk.CTkComboBox(self.tab_led, values=list(LED_MODES.keys()), command=self.store_led_state, width=300)
         self.cb_led.pack(pady=30)
 
+        # --- MAPPINGS TAB ---
         self.mapping_scroll = ctk.CTkScrollableFrame(self.tab_mappings, fg_color="transparent")
         self.mapping_scroll.pack(fill="both", expand=True, padx=10, pady=10)
         self.refresh_mappings_ui()
+
+    def setup_macro_tab_content(self):
+        macro_container = ctk.CTkFrame(self.tab_macro, fg_color="transparent")
+        macro_container.pack(fill="both", expand=True, padx=10, pady=5)
+
+        # Toolbar row 1: Controls
+        tb1 = ctk.CTkFrame(macro_container, fg_color="transparent")
+        tb1.pack(fill="x", pady=(2, 6))
+
+        self.btn_record_macro = ctk.CTkButton(
+            tb1, text="● RECORD", width=95, height=28,
+            font=("Segoe UI", 11, "bold"), fg_color="#b71c1c", hover_color="#d32f2f",
+            command=self.toggle_macro_recording
+        )
+        self.btn_record_macro.pack(side="left", padx=(0, 6))
+
+        self.var_macro_compact = ctk.BooleanVar(value=True)
+        self.chk_macro_compact = ctk.CTkCheckBox(
+            tb1, text="Smart Compact", variable=self.var_macro_compact,
+            font=("Segoe UI", 11), fg_color=Theme.ACTIVE_BUTTON
+        )
+        self.chk_macro_compact.pack(side="left", padx=4)
+
+        self.lbl_macro_status = ctk.CTkLabel(
+            tb1, text="", font=("Segoe UI", 11, "italic"), text_color="#ff5252"
+        )
+        self.lbl_macro_status.pack(side="left", padx=8)
+
+        self.btn_clear_macro = ctk.CTkButton(
+            tb1, text="Clear", width=55, height=28,
+            font=("Segoe UI", 11), fg_color="#331111", hover_color="#551111",
+            command=self.clear_current_macro
+        )
+        self.btn_clear_macro.pack(side="right", padx=(4, 0))
+
+        self.btn_test_macro = ctk.CTkButton(
+            tb1, text="▶ Test", width=70, height=28,
+            font=("Segoe UI", 11, "bold"), fg_color="#1b5e20", hover_color="#2e7d32",
+            command=self.test_current_macro
+        )
+        self.btn_test_macro.pack(side="right", padx=4)
+
+        # Toolbar row 2: Add Steps
+        tb2 = ctk.CTkFrame(macro_container, fg_color="transparent")
+        tb2.pack(fill="x", pady=(0, 6))
+
+        ctk.CTkLabel(tb2, text="Add Step:", font=("Segoe UI", 11, "bold"), text_color=Theme.TEXT_SECONDARY).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(tb2, text="+ Key Tap", width=75, height=24, font=("Segoe UI", 10), fg_color=Theme.WIDGET_BG, hover_color=Theme.BUTTON_HOVER, command=lambda: self.add_macro_step("press")).pack(side="left", padx=2)
+        ctk.CTkButton(tb2, text="+ Text", width=65, height=24, font=("Segoe UI", 10), fg_color=Theme.WIDGET_BG, hover_color=Theme.BUTTON_HOVER, command=lambda: self.add_macro_step("text")).pack(side="left", padx=2)
+        ctk.CTkButton(tb2, text="+ Delay", width=65, height=24, font=("Segoe UI", 10), fg_color=Theme.WIDGET_BG, hover_color=Theme.BUTTON_HOVER, command=lambda: self.add_macro_step("delay")).pack(side="left", padx=2)
+        ctk.CTkButton(tb2, text="+ Hold", width=65, height=24, font=("Segoe UI", 10), fg_color=Theme.WIDGET_BG, hover_color=Theme.BUTTON_HOVER, command=lambda: self.add_macro_step("down")).pack(side="left", padx=2)
+        ctk.CTkButton(tb2, text="+ Release", width=70, height=24, font=("Segoe UI", 10), fg_color=Theme.WIDGET_BG, hover_color=Theme.BUTTON_HOVER, command=lambda: self.add_macro_step("up")).pack(side="left", padx=2)
+
+        # Visual Step Timeline Frame
+        self.macro_scroll = ctk.CTkScrollableFrame(macro_container, fg_color="#121212", corner_radius=8, height=135)
+        self.macro_scroll.pack(fill="both", expand=True, pady=2)
+
+    def refresh_macro_composer_ui(self):
+        if not self.running or not self.winfo_exists(): return
+        for w in self.macro_scroll.winfo_children():
+            w.destroy()
+
+        d = self.current_data[self.selected_key_index]
+        steps = d.get("steps", [])
+
+        if d.get("type") != "macro":
+            empty_lbl = ctk.CTkLabel(
+                self.macro_scroll,
+                text="Key is in Single Key/Media mode.\nClick '● RECORD' or '+ Add Step' to build a macro.",
+                font=("Segoe UI", 11, "italic"), text_color=Theme.TEXT_SECONDARY
+            )
+            empty_lbl.pack(pady=25)
+            return
+
+        if not steps:
+            empty_lbl = ctk.CTkLabel(
+                self.macro_scroll,
+                text="No steps configured.\nClick '● RECORD' to capture actions or add steps manually above.",
+                font=("Segoe UI", 11, "italic"), text_color=Theme.TEXT_SECONDARY
+            )
+            empty_lbl.pack(pady=25)
+            return
+
+        badge_colors = {
+            "press": ("TAP KEY", "#1976d2"),
+            "text": ("TYPE TEXT", "#388e3c"),
+            "delay": ("DELAY", "#f57c00"),
+            "down": ("HOLD", "#7b1fa2"),
+            "up": ("RELEASE", "#512da8")
+        }
+
+        for idx, step in enumerate(steps):
+            card = ctk.CTkFrame(self.macro_scroll, fg_color=Theme.WIDGET_BG, corner_radius=6)
+            card.pack(fill="x", pady=2, padx=4)
+
+            # Step number
+            ctk.CTkLabel(card, text=f"#{idx+1}", font=("Segoe UI", 10, "bold"), text_color=Theme.TEXT_SECONDARY, width=28).pack(side="left", padx=4)
+
+            # Type badge
+            badge_text, badge_bg = badge_colors.get(step.get("type"), ("STEP", "#444"))
+            badge = ctk.CTkLabel(card, text=badge_text, font=("Segoe UI", 9, "bold"), fg_color=badge_bg, text_color="white", corner_radius=4, width=68, height=20)
+            badge.pack(side="left", padx=4)
+
+            # Step Content Editor
+            stype = step.get("type")
+            if stype in ("press", "down", "up"):
+                entry_key = ctk.CTkEntry(card, height=24, width=130, font=("Segoe UI", 11))
+                entry_key.insert(0, step.get("key", ""))
+                entry_key.pack(side="left", padx=5)
+                entry_key.bind("<KeyRelease>", lambda e, s=step, ent=entry_key: self._on_step_text_change(s, "key", ent.get()))
+
+                btn_cap = ctk.CTkButton(
+                    card, text="⌨", width=26, height=24, fg_color=Theme.BUTTON_HOVER, hover_color="#555",
+                    command=lambda s=step: self.capture_key_dialog(lambda k, target_step=s: self._update_step_key(target_step, k))
+                )
+                btn_cap.pack(side="left", padx=2)
+
+            elif stype == "delay":
+                entry_ms = ctk.CTkEntry(card, height=24, width=65, font=("Segoe UI", 11))
+                entry_ms.insert(0, str(step.get("ms", 50)))
+                entry_ms.pack(side="left", padx=5)
+                entry_ms.bind("<KeyRelease>", lambda e, s=step, ent=entry_ms: self._on_step_num_change(s, "ms", ent.get()))
+                ctk.CTkLabel(card, text="ms", font=("Segoe UI", 11), text_color=Theme.TEXT_SECONDARY).pack(side="left")
+
+            elif stype == "text":
+                entry_txt = ctk.CTkEntry(card, height=24, font=("Segoe UI", 11))
+                entry_txt.insert(0, step.get("text", ""))
+                entry_txt.pack(side="left", fill="x", expand=True, padx=5)
+                entry_txt.bind("<KeyRelease>", lambda e, s=step, ent=entry_txt: self._on_step_text_change(s, "text", ent.get()))
+
+            # Reorder & Delete controls
+            btn_del = ctk.CTkButton(card, text="✕", width=24, height=24, fg_color="#441111", hover_color="#802122", command=lambda i=idx: self.delete_macro_step(i))
+            btn_del.pack(side="right", padx=(2, 4))
+
+            btn_dn = ctk.CTkButton(card, text="▼", width=24, height=24, fg_color=Theme.BUTTON_HOVER, state="normal" if idx < len(steps)-1 else "disabled", command=lambda i=idx: self.move_macro_step(i, 1))
+            btn_dn.pack(side="right", padx=2)
+
+            btn_up = ctk.CTkButton(card, text="▲", width=24, height=24, fg_color=Theme.BUTTON_HOVER, state="normal" if idx > 0 else "disabled", command=lambda i=idx: self.move_macro_step(i, -1))
+            btn_up.pack(side="right", padx=2)
+
+    def _on_step_text_change(self, step, field, value):
+        step[field] = value
+        self.save_presets_file()
+
+    def _on_step_num_change(self, step, field, value):
+        try:
+            step[field] = int(value)
+            self.save_presets_file()
+        except: pass
+
+    def _update_step_key(self, step, key_str):
+        step["key"] = key_str
+        self.save_presets_file()
+        self.refresh_macro_composer_ui()
+
+    def add_macro_step(self, step_type):
+        d = self.current_data[self.selected_key_index]
+        if d.get("type") != "macro":
+            d["type"] = "macro"
+            d["steps"] = []
+        steps = d.setdefault("steps", [])
+
+        if step_type == "press":
+            steps.append({"type": "press", "key": "enter"})
+        elif step_type == "text":
+            steps.append({"type": "text", "text": "Hello World"})
+        elif step_type == "delay":
+            steps.append({"type": "delay", "ms": 100})
+        elif step_type == "down":
+            steps.append({"type": "down", "key": "shift"})
+        elif step_type == "up":
+            steps.append({"type": "up", "key": "shift"})
+
+        self.refresh_macro_composer_ui()
+        self.draw_visualizer()
+        self.save_presets_file()
+
+    def move_macro_step(self, index, delta):
+        steps = self.current_data[self.selected_key_index].get("steps", [])
+        new_idx = index + delta
+        if 0 <= new_idx < len(steps):
+            steps[index], steps[new_idx] = steps[new_idx], steps[index]
+            self.refresh_macro_composer_ui()
+            self.save_presets_file()
+
+    def delete_macro_step(self, index):
+        steps = self.current_data[self.selected_key_index].get("steps", [])
+        if 0 <= index < len(steps):
+            steps.pop(index)
+            self.refresh_macro_composer_ui()
+            self.draw_visualizer()
+            self.save_presets_file()
+
+    def clear_current_macro(self):
+        d = self.current_data[self.selected_key_index]
+        if d.get("type") == "macro":
+            d["steps"] = []
+            self.refresh_macro_composer_ui()
+            self.draw_visualizer()
+            self.save_presets_file()
+
+    def toggle_macro_recording(self):
+        if not keyboard:
+            messagebox.showerror("Error", "Keyboard library is missing.")
+            return
+        if getattr(self, "is_recording_macro", False):
+            self.stop_macro_recording()
+        else:
+            self.start_macro_recording()
+
+    def start_macro_recording(self):
+        self.is_recording_macro = True
+        self.btn_record_macro.configure(text="■ STOP", fg_color="#ff1744", hover_color="#d50000")
+        self.lbl_macro_status.configure(text="● Recording keystrokes... Click Stop when finished.")
+
+        d = self.current_data[self.selected_key_index]
+        if d.get("type") != "macro":
+            d["type"] = "macro"
+            d["steps"] = []
+
+        self.macro_recorded_events = []
+        self.macro_last_event_time = time.time()
+
+        def on_record(event):
+            if not getattr(self, "is_recording_macro", False): return
+            now = time.time()
+            delta = now - self.macro_last_event_time
+            self.macro_last_event_time = now
+            self.macro_recorded_events.append((event.name.lower(), event.event_type, delta))
+
+        self.macro_hook = keyboard.hook(on_record)
+
+    def stop_macro_recording(self):
+        self.is_recording_macro = False
+        if hasattr(self, "macro_hook") and self.macro_hook:
+            try: keyboard.unhook(self.macro_hook)
+            except: pass
+            self.macro_hook = None
+
+        self.btn_record_macro.configure(text="● RECORD", fg_color="#b71c1c", hover_color="#d32f2f")
+        self.lbl_macro_status.configure(text="")
+
+        compact = self.var_macro_compact.get()
+        new_steps = self.process_recorded_events(self.macro_recorded_events, compact)
+
+        if new_steps:
+            d = self.current_data[self.selected_key_index]
+            existing = d.setdefault("steps", [])
+            existing.extend(new_steps)
+            self.refresh_macro_composer_ui()
+            self.draw_visualizer()
+            self.save_presets_file()
+
+    def process_recorded_events(self, events, smart_compact=True):
+        steps = []
+        if not events: return steps
+
+        if not smart_compact:
+            for idx, (name, etype, delta) in enumerate(events):
+                if idx > 0 and delta >= 0.02:
+                    steps.append({"type": "delay", "ms": min(5000, max(10, int(delta * 1000)))})
+                steps.append({"type": "down" if etype == "down" else "up", "key": name})
+            return steps
+
+        i = 0
+        n = len(events)
+        while i < n:
+            name, etype, delta = events[i]
+            if steps and delta >= 0.035:
+                steps.append({"type": "delay", "ms": min(5000, max(20, int(delta * 1000)))})
+
+            if etype == "down":
+                # Single key tap check
+                if i + 1 < n and events[i+1][0] == name and events[i+1][1] == "up":
+                    steps.append({"type": "press", "key": name})
+                    i += 2
+                    continue
+
+                # Modifier combo check
+                mods = []
+                j = i
+                while j < n and events[j][1] == "down" and events[j][0] in ("ctrl", "control", "shift", "alt", "windows", "win"):
+                    clean = "ctrl" if "ctrl" in events[j][0] else "win" if "win" in events[j][0] else events[j][0]
+                    mods.append(clean)
+                    j += 1
+
+                if j < n and events[j][1] == "down" and mods:
+                    key = events[j][0]
+                    if j + 1 < n and events[j+1][0] == key and events[j+1][1] == "up":
+                        combo_str = "+".join(mods + [key])
+                        steps.append({"type": "press", "key": combo_str})
+                        k = j + 2
+                        rem = set(mods)
+                        while k < n and events[k][1] == "up" and (events[k][0] in rem or ("ctrl" in events[k][0] and "ctrl" in rem)):
+                            k += 1
+                        i = k
+                        continue
+
+                steps.append({"type": "down", "key": name})
+                i += 1
+            else:
+                steps.append({"type": "up", "key": name})
+                i += 1
+        return steps
+
+    def test_current_macro(self):
+        d = self.current_data[self.selected_key_index]
+        steps = d.get("steps", [])
+        if not steps:
+            messagebox.showinfo("Macro Empty", "Add some steps to the macro first!")
+            return
+
+        def _run():
+            self.btn_test_macro.configure(text="In 1s...", state="disabled")
+            time.sleep(1.0)
+            self.btn_test_macro.configure(text="Testing...")
+            MacroExecutor.play_macro(steps)
+            time.sleep(0.5)
+            self.btn_test_macro.configure(text="▶ Test", state="normal")
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def capture_key_dialog(self, callback):
+        if not keyboard:
+            messagebox.showerror("Error", "Keyboard library is missing.")
+            return
+
+        win = ctk.CTkToplevel(self)
+        win.title("Capture Key / Shortcut")
+        win.geometry("360x200")
+        win.resizable(False, False)
+        win.attributes("-topmost", True)
+        win.configure(fg_color=Theme.CONTAINER_BG)
+
+        try:
+            x = self.winfo_x() + (self.winfo_width()//2) - 180
+            y = self.winfo_y() + (self.winfo_height()//2) - 100
+            win.geometry(f"+{x}+{y}")
+        except: pass
+
+        ctk.CTkLabel(win, text="KEY CAPTURE", font=Theme.FONT_SUBHEADER).pack(pady=(15, 5))
+        ctk.CTkLabel(win, text="Press the key or combination:", font=Theme.FONT_BODY, text_color=Theme.TEXT_SECONDARY).pack()
+
+        lbl_detected = ctk.CTkLabel(win, text="[ Waiting for input... ]", font=("Segoe UI", 14, "bold"), text_color=Theme.CONNECTED_COLOR)
+        lbl_detected.pack(pady=12)
+
+        pressed_mods = set()
+        current_combo = [""]
+
+        def on_event(event):
+            name = event.name.lower()
+            if event.event_type == "down":
+                if name in ("ctrl", "control", "shift", "alt", "windows", "win"):
+                    clean = "ctrl" if "ctrl" in name else "win" if "win" in name else name
+                    pressed_mods.add(clean)
+                else:
+                    combo = list(pressed_mods) + [name]
+                    combo_str = "+".join(combo)
+                    current_combo[0] = combo_str
+                    try:
+                        win.after(0, lambda c=combo_str: lbl_detected.configure(text=c.upper()))
+                    except: pass
+            elif event.event_type == "up":
+                clean = "ctrl" if "ctrl" in name else "win" if "win" in name else name
+                if clean in pressed_mods:
+                    pressed_mods.discard(clean)
+
+        hook = keyboard.hook(on_event)
+
+        def accept():
+            try: keyboard.unhook(hook)
+            except: pass
+            val = current_combo[0]
+            win.destroy()
+            if val: callback(val)
+
+        def cancel():
+            try: keyboard.unhook(hook)
+            except: pass
+            win.destroy()
+
+        win.protocol("WM_DELETE_WINDOW", cancel)
+
+        btn_frame = ctk.CTkFrame(win, fg_color="transparent")
+        btn_frame.pack(pady=10)
+        ctk.CTkButton(btn_frame, text="ACCEPT", width=90, fg_color=Theme.ACTIVE_BUTTON, text_color="black", command=accept).pack(side="left", padx=5)
+        ctk.CTkButton(btn_frame, text="CANCEL", width=90, fg_color=Theme.BUTTON_HOVER, command=cancel).pack(side="left", padx=5)
+
+    def grab_app_for_volume(self):
+        def delayed():
+            time.sleep(3)
+            app, _ = self.get_active_window_info()
+            if app:
+                self.entry_app_name.delete(0, 'end')
+                self.entry_app_name.insert(0, app)
+                self.store_ui_state()
+                self.after(0, lambda: messagebox.showinfo("Captured", f"Target set to: {app}"))
+            else:
+                self.after(0, lambda: messagebox.showerror("Error", "Could not detect app."))
+        messagebox.showinfo("Ready", "Focus the target app within 3 seconds...")
+        threading.Thread(target=delayed, daemon=True).start()
 
     def set_active_as_default(self):
         if not self.current_preset_name: return
@@ -891,7 +1481,7 @@ class VMacroApp(ctk.CTk):
         def delayed_capture():
             time.sleep(3)
             app_name, title = self.get_active_window_info()
-            if app_name and app_name.lower() not in["python.exe", "vmacropad.exe"]:
+            if app_name and app_name.lower() not in ["python.exe", "vmacropad.exe"]:
                 self.after(0, lambda: self.show_link_dialog(app_name, title))
             else:
                 self.after(0, lambda: messagebox.showerror("Error", "Could not identify target app."))
@@ -969,29 +1559,27 @@ class VMacroApp(ctk.CTk):
 
     def safe_auto_load(self, target_preset):
         if self.running and self.winfo_exists():
-            # is_auto=True prevents setting manual_override to True
             self.load_preset_by_name(target_preset, is_auto=True)
             self.start_upload()
 
     def load_preset_by_name(self, name, is_auto=False):
         if name not in self.presets: return
         
-        # If loaded manually, enable override lock so we don't snap back to Default immediately
         if not is_auto:
             self.manual_override = True
-            # Also update last_auto_uploaded so the loop knows where we are
             self.last_auto_uploaded_preset = name
             
         self.current_preset_name = name
         self.save_config_state()
         data = self.presets[name]
         
-        cleaned_data =[]
+        cleaned_data = []
         for d in self.normalize_slots(data["keys"]):
             new_d = dict(d)
             if "type" not in new_d: new_d["type"] = "key"
             if "code" not in new_d: new_d["code"] = 0
             if "mouse_btn" not in new_d: new_d["mouse_btn"] = 0
+            if "steps" not in new_d: new_d["steps"] = []
             if "mouse_scroll" not in new_d: new_d["mouse_scroll"] = 0
             
             if new_d["type"] == "mouse":
@@ -1036,7 +1624,7 @@ class VMacroApp(ctk.CTk):
             except: pass
 
     def create_rounded_rect(self, x1, y1, x2, y2, radius=25, **kwargs):
-        points =[x1+radius, y1, x1+radius, y1, x2-radius, y1, x2-radius, y1, x2, y1, x2, y1+radius, x2, y1+radius, x2, y2-radius, x2, y2-radius, x2, y2, x2-radius, y2, x2-radius, y2, x1+radius, y2, x1+radius, y2, x1, y2, x1, y2-radius, x1, y2-radius, x1, y1+radius, x1, y1+radius, x1, y1]
+        points = [x1+radius, y1, x1+radius, y1, x2-radius, y1, x2-radius, y1, x2, y1, x2, y1+radius, x2, y1+radius, x2, y2-radius, x2, y2-radius, x2, y2, x2-radius, y2, x2-radius, y2, x1+radius, y2, x1+radius, y2, x1, y2, x1, y2-radius, x1, y2-radius, x1, y1+radius, x1, y1+radius, x1, y1]
         return self.canvas.create_polygon(points, **kwargs, smooth=True)
 
     def draw_visualizer(self):
@@ -1071,7 +1659,28 @@ class VMacroApp(ctk.CTk):
             tag = f"key_{i}"
             self.create_rounded_rect(x, key_y, x+key_size, key_y+key_size, radius=15, fill=fill, outline=outline, width=width, tags=tag)
             text_color = Theme.TEXT_INVERSE if (is_sel and not self.is_dark(accent)) else Theme.TEXT_PRIMARY
-            self.canvas.create_text(x + key_size/2, key_y + key_size/2, text=str(i+1), fill=text_color, font=("Segoe UI", 24, "bold"), tags=tag)
+            
+            d = self.current_data[i] if i < len(self.current_data) else {}
+            dtype = d.get("type", "key")
+            sub_text = ""
+            if dtype == "macro":
+                sub_text = f"MACRO ({len(d.get('steps', []))})"
+            elif dtype == "media":
+                sub_text = "MEDIA"
+            elif dtype == "app_vol":
+                sub_text = "VOL"
+            elif dtype == "mouse":
+                sub_text = "MOUSE"
+            else:
+                code = d.get("code", 0)
+                sub_text = next((k for k, v in KEY_MAP.items() if v == code), "") if code else ""
+                if len(sub_text) > 8: sub_text = sub_text[:7] + ".."
+
+            if sub_text:
+                self.canvas.create_text(x + key_size/2, key_y + key_size/2 - 8, text=str(i+1), fill=text_color, font=("Segoe UI", 20, "bold"), tags=tag)
+                self.canvas.create_text(x + key_size/2, key_y + key_size/2 + 18, text=sub_text, fill=text_color if is_sel else Theme.TEXT_SECONDARY, font=("Segoe UI", 8, "bold"), tags=tag)
+            else:
+                self.canvas.create_text(x + key_size/2, key_y + key_size/2, text=str(i+1), fill=text_color, font=("Segoe UI", 24, "bold"), tags=tag)
 
         if not has_knob:
             return
@@ -1138,84 +1747,85 @@ class VMacroApp(ctk.CTk):
 
     def update_editor_ui(self):
         if not self.running or not self.winfo_exists(): return
-        self._updating_ui = True
+        d = self.current_data[self.selected_key_index]
+        dtype = d.get("type", "key")
+        
         try:
-            d = self.current_data[self.selected_key_index]
-            dtype = d.get("type", "key")
-            
             if dtype == "media":
                 self.editor_frame.set("Media")
-                self.cb_media.set(next((k for k,v in MEDIA_MAP.items() if v == (d.get("b1", 0), d.get("b2", 0))), "None"))
+                self.cb_media.set(next((k for k, v in MEDIA_MAP.items() if v == (d.get("b1", 0), d.get("b2", 0))), "None"))
+            elif dtype == "app_vol":
+                self.editor_frame.set("App Audio")
+                self.entry_app_name.delete(0, 'end')
+                self.entry_app_name.insert(0, d.get("app", ""))
+                act_map = {"up": "Volume Up", "down": "Volume Down", "mute": "Mute"}
+                self.cb_app_action.set(act_map.get(d.get("action", "up"), "Volume Up"))
+            elif dtype == "macro":
+                self.editor_frame.set("Macro Composer")
+                self.refresh_macro_composer_ui()
             else:
-                self.editor_frame.set("Input / Macro")
+                self.editor_frame.set("Keys & Mouse")
                 mod = d.get("mod", 0)
                 self.var_ctrl.set(bool(mod & 1))
                 self.var_shift.set(bool(mod & 2))
                 self.var_alt.set(bool(mod & 4))
                 self.var_win.set(bool(mod & 8))
-                
+
                 code = d.get("code", 0)
-                self.cb_key.set(next((k for k,v in KEY_MAP.items() if v == code), "None"))
-                
+                self.cb_key.set(next((k for k, v in KEY_MAP.items() if v == code), "None"))
+
                 m_btn = d.get("mouse_btn", 0)
                 m_scr = d.get("mouse_scroll", 0)
-                self.cb_mouse_btn.set(next((k for k,v in MOUSE_BUTTONS.items() if v == m_btn), "None"))
-                self.cb_mouse_scroll.set(next((k for k,v in MOUSE_WHEEL.items() if v == m_scr), "None"))
-            
-            self.cb_led.set(next((k for k,v in LED_MODES.items() if v == self.led_mode), "Static"))
-        except: pass
-        finally:
-            self._updating_ui = False
+                self.cb_mouse_btn.set(next((k for k, v in MOUSE_BUTTONS.items() if v == m_btn), "None"))
+                self.cb_mouse_scroll.set(next((k for k, v in MOUSE_WHEEL.items() if v == m_scr), "None"))
 
-    def store_ui_state(self, source=None):
-        if not self.running or self.is_uploading or getattr(self, '_updating_ui', False): return
+            self.refresh_macro_composer_ui()
+            self.cb_led.set(next((k for k, v in LED_MODES.items() if v == self.led_mode), "Static"))
+        except: pass
+
+    def store_ui_state(self, _=None):
+        if not self.running or self.is_uploading: return
         tab = self.editor_frame.get()
         idx = self.selected_key_index
         
-        if tab == "Input / Macro":
+        if tab == "Keys & Mouse":
             mod = (1 if self.var_ctrl.get() else 0) | (2 if self.var_shift.get() else 0) | (4 if self.var_alt.get() else 0) | (8 if self.var_win.get() else 0)
-            
-            if source == "key":
-                self.cb_mouse_btn.set("None")
-                self.cb_mouse_scroll.set("None")
-            elif source in ("mouse_btn", "mouse_scroll"):
-                self.cb_key.set("None")
-
             key_code = KEY_MAP.get(self.cb_key.get(), 0)
             mouse_btn = MOUSE_BUTTONS.get(self.cb_mouse_btn.get(), 0)
             mouse_scroll = MOUSE_WHEEL.get(self.cb_mouse_scroll.get(), 0)
             
-            t = "key"
+            old_steps = self.current_data[idx].get("steps", [])
             if mouse_btn != 0 or mouse_scroll != 0:
-                t = "mouse"
-                
-            self.current_data[idx] = {
-                "type": t,
-                "mod": mod,
-                "code": key_code,
-                "mouse_btn": mouse_btn,
-                "mouse_scroll": mouse_scroll
-            }
+                self.current_data[idx] = {
+                    "type": "mouse", "mod": mod, "code": 0,
+                    "mouse_btn": mouse_btn, "mouse_scroll": mouse_scroll,
+                    "steps": old_steps
+                }
+            else:
+                self.current_data[idx] = {
+                    "type": "key", "mod": mod, "code": key_code,
+                    "mouse_btn": 0, "mouse_scroll": 0,
+                    "steps": old_steps
+                }
                 
         elif tab == "Media":
             b1, b2 = MEDIA_MAP.get(self.cb_media.get(), (0,0))
             self.current_data[idx] = {"type": "media", "b1": b1, "b2": b2}
-            
-        if self.current_preset_name in self.presets:
-            self.presets[self.current_preset_name]["keys"] = [dict(x) for x in self.current_data]
-            self.save_presets_file()
 
-    def store_led_state(self, value=None):
+        elif tab == "App Audio":
+            act_map = {"Volume Up": "up", "Volume Down": "down", "Mute": "mute"}
+            action = act_map.get(self.cb_app_action.get(), "up")
+            app_name = self.entry_app_name.get().strip()
+            self.current_data[idx] = {"type": "app_vol", "app": app_name, "action": action}
+
+    def store_led_state(self, _=None):
         self.led_mode = LED_MODES.get(self.cb_led.get(), 1)
-        if self.current_preset_name in self.presets:
-            self.presets[self.current_preset_name]["led"] = self.led_mode
-            self.save_presets_file()
 
     def add_preset(self):
         name = ctk.CTkInputDialog(text="Preset Name:", title="Save").get_input()
         if not name: return
         color = colorchooser.askcolor()[1] or "#888888"
-        self.presets[name] = {"keys":[dict(x) for x in self.current_data], "led": self.led_mode, "color": color}
+        self.presets[name] = {"keys": [dict(x) for x in self.current_data], "led": self.led_mode, "color": color}
         self.save_presets_file()
         self.refresh_preset_list()
         self.load_preset_by_name(name)
@@ -1242,22 +1852,75 @@ class VMacroApp(ctk.CTk):
             try:
                 self.pad.select_layer(0)
                 time.sleep(0.05)
+                
+                new_hotkeys = []
+
                 for i, d in enumerate(self.current_data):
                     t = d.get("type")
                     if t == "key": 
-                        self.pad.set_key(i, d.get("mod", 0), d.get("code", 0))
+                        self.pad.set_key(i, d["mod"], d["code"])
                     elif t == "media": 
-                        self.pad.set_media(i, d.get("b1", 0), d.get("b2", 0))
+                        self.pad.set_media(i, d["b1"], d["b2"])
                     elif t == "mouse": 
-                        self.pad.set_mouse(i, d.get("mouse_btn", 0), d.get("mouse_scroll", 0), d.get("mod", 0))
+                        self.pad.set_mouse(i, d["mouse_btn"], d["mouse_scroll"], d.get("mod", 0))
+                    elif t == "app_vol":
+                        trigger_code = INTERNAL_TRIGGER_KEYS[i]
+                        self.pad.set_key(i, TRIGGER_MODIFIER, trigger_code)
+                        
+                        if keyboard and AudioUtilities:
+                            f_key = f"f{13 + (trigger_code - 104)}"
+                            hk_str = f"ctrl+alt+shift+{f_key}"
+                            new_hotkeys.append({
+                                "type": "app_vol",
+                                "hotkey": hk_str,
+                                "app": d.get("app"),
+                                "action": d.get("action")
+                            })
+                    elif t == "macro":
+                        trigger_code = INTERNAL_TRIGGER_KEYS[i]
+                        self.pad.set_key(i, TRIGGER_MODIFIER, trigger_code)
+                        
+                        if keyboard:
+                            f_key = f"f{13 + (trigger_code - 104)}"
+                            hk_str = f"ctrl+alt+shift+{f_key}"
+                            new_hotkeys.append({
+                                "type": "macro",
+                                "hotkey": hk_str,
+                                "steps": list(d.get("steps", []))
+                            })
                     time.sleep(0.02)
                 self.pad.set_led(self.led_mode)
                 self.pad.save_to_flash()
+                
+                self.after(0, lambda: self.refresh_hotkeys(new_hotkeys))
             except Exception as e:
                 print(f"Upload Error: {e}")
                 self.after(0, self.upload_finished, False)
             else:
                 self.after(0, self.upload_finished, True)
+
+    def refresh_hotkeys(self, new_hotkeys):
+        if not keyboard: return
+        
+        try:
+            for hk in self.active_hotkeys:
+                keyboard.remove_hotkey(hk)
+        except: pass
+        self.active_hotkeys.clear()
+        
+        for item in new_hotkeys:
+            try:
+                if item.get("type") == "macro":
+                    m_steps = list(item.get("steps", []))
+                    cb = lambda s=m_steps: MacroExecutor.play_macro(s)
+                    hk = keyboard.add_hotkey(item["hotkey"], cb, suppress=True)
+                    self.active_hotkeys.append(hk)
+                else:
+                    cb = lambda a=item["app"], ac=item["action"]: AppAudioController.adjust_app_volume(a, ac)
+                    hk = keyboard.add_hotkey(item["hotkey"], cb, suppress=True) 
+                    self.active_hotkeys.append(hk)
+            except Exception as e:
+                print(f"Hotkey Error: {e}")
 
     def upload_finished(self, success):
         self.set_blocking_state(False)
@@ -1349,7 +2012,7 @@ class VMacroApp(ctk.CTk):
         return lambda item: self.current_preset_name == name
 
     def create_tray_menu(self):
-        items =[pystray.MenuItem("Open", self.show_window_tray, default=True), pystray.Menu.SEPARATOR]
+        items = [pystray.MenuItem("Open", self.show_window_tray, default=True), pystray.Menu.SEPARATOR]
         for name in self.presets:
             items.append(pystray.MenuItem(
                 name, 
@@ -1387,6 +2050,12 @@ class VMacroApp(ctk.CTk):
     def _perform_shutdown(self):
         if self.tray_icon:
             self.tray_icon.stop()
+        if hasattr(self, "macro_hook") and self.macro_hook:
+            try: keyboard.unhook(self.macro_hook)
+            except: pass
+        if keyboard:
+            try: keyboard.unhook_all()
+            except: pass
         self.destroy()
         os._exit(0)
 
